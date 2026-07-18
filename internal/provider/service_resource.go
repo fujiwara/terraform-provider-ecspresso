@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -45,6 +46,7 @@ type serviceResourceModel struct {
 	ConfigPath        types.String `tfsdk:"config_path"`
 	TFStateValues     types.String `tfsdk:"tfstate_values"`
 	TFStateFuncPrefix types.String `tfsdk:"tfstate_func_prefix"`
+	RedeployOnChange  types.Bool   `tfsdk:"redeploy_on_change"`
 	DestroyAction     types.String `tfsdk:"destroy_action"`
 	ServiceArn        types.String `tfsdk:"service_arn"`
 	ServiceName       types.String `tfsdk:"service_name"`
@@ -77,7 +79,7 @@ func (r *serviceResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				},
 			},
 			"tfstate_values": schema.StringAttribute{
-				Description: "A JSON object — pass it with `jsonencode({...})` — mapping tfstate addresses (`\"aws_iam_role.task\"`, `\"output.foo\"`) to values that ecspresso's `tfstate(...)` lookups resolve against, including nested lookups like `tfstate('aws_iam_role.task.arn')`. These take precedence over the tfstate file the plugin would load from `path` / `url`. A diff here is the primary signal that triggers an `ecspresso deploy`. It is a JSON string (not a typed object) so that referencing whole resource objects created in the same apply does not trip Terraform's \"inconsistent final plan\".",
+				Description: "A JSON object — pass it with `jsonencode({...})` — mapping tfstate addresses (`\"aws_iam_role.task\"`, `\"output.foo\"`) to values that ecspresso's `tfstate(...)` lookups resolve against, including nested lookups like `tfstate('aws_iam_role.task.arn')`. These take precedence over the tfstate file the plugin would load from `path` / `url`. By default a diff here only updates Terraform state; set `redeploy_on_change = true` to make it trigger an `ecspresso deploy`. It is a JSON string (not a typed object) so that referencing whole resource objects created in the same apply does not trip Terraform's \"inconsistent final plan\".",
 				Optional:    true,
 			},
 			"tfstate_func_prefix": schema.StringAttribute{
@@ -85,6 +87,12 @@ func (r *serviceResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
+			},
+			"redeploy_on_change": schema.BoolAttribute{
+				Description: "Whether a diff in `tfstate_values` / `tfstate_func_prefix` triggers an `ecspresso deploy` on the next apply. Defaults to `false`: this provider is meant for bootstrap, so `ecspresso deploy` runs only when the resource is created, and later input changes are absorbed into Terraform state without touching AWS. Setting `true` restores deploy-on-diff, but day-to-day deploys are still better done with the ecspresso CLI, which offers the full feature set (`--force-new-deployment`, rollback, diff, ...) that this provider does not expose.",
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
 			},
 			"destroy_action": schema.StringAttribute{
 				Description: "Action taken on destroy. `delete` (default) scales the service to 0, drains tasks, then deletes the service. `ignore` leaves the service untouched in AWS and only removes it from Terraform state.",
@@ -235,8 +243,10 @@ func (r *serviceResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	if !updateNeedsDeploy(plan, state) {
-		// Only state-only attributes (e.g. destroy_action) changed; preserve
-		// the existing computed values and skip the ecspresso deploy.
+		// State-only update: either only non-deploy attributes (e.g.
+		// destroy_action) changed, or redeploy_on_change is false (the
+		// default) and input changes are absorbed without deploying.
+		// Preserve the existing computed values and skip ecspresso.
 		info := &ecspressoapi.ServiceInfo{
 			ServiceArn:  state.ServiceArn.ValueString(),
 			ServiceName: state.ServiceName.ValueString(),
@@ -278,7 +288,8 @@ func (r *serviceResource) Update(ctx context.Context, req resource.UpdateRequest
 // ModifyPlan controls how last_apply_at shows up in plan output. On
 // Update, set it to Unknown ("(known after apply)") when an ecspresso
 // deploy will actually run, and carry the prior state value forward
-// when the update is state-only (e.g. destroy_action change). On
+// when the update is state-only (redeploy_on_change is false, or only
+// non-deploy attributes like destroy_action changed). On
 // Create the attribute is naturally Unknown so no action is needed;
 // on Destroy there is no plan to mutate.
 func (r *serviceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -313,9 +324,14 @@ var nowTimestamp = func() string {
 }
 
 // updateNeedsDeploy reports whether an Update should invoke ecspresso deploy.
-// destroy_action only affects Delete behaviour and must not trigger a
-// redeploy. config_path is RequiresReplace so it never reaches Update.
+// A deploy runs only when redeploy_on_change is opted in (planned value, so
+// flipping it takes effect from the same apply) AND a deploy-relevant input
+// changed. destroy_action only affects Delete behaviour and must not trigger
+// a redeploy. config_path is RequiresReplace so it never reaches Update.
 func updateNeedsDeploy(plan, state serviceResourceModel) bool {
+	if !plan.RedeployOnChange.ValueBool() {
+		return false
+	}
 	return !plan.TFStateValues.Equal(state.TFStateValues) ||
 		!plan.TFStateFuncPrefix.Equal(state.TFStateFuncPrefix)
 }

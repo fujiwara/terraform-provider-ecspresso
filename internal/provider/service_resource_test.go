@@ -69,6 +69,7 @@ func TestUpdateNeedsDeploy(t *testing.T) {
 			ConfigPath:        types.StringValue("ecspresso.yml"),
 			TFStateValues:     types.StringValue(`{"k":"v"}`),
 			TFStateFuncPrefix: types.StringValue(""),
+			RedeployOnChange:  types.BoolValue(false),
 			DestroyAction:     types.StringValue("delete"),
 		}
 	}
@@ -82,13 +83,27 @@ func TestUpdateNeedsDeploy(t *testing.T) {
 		{"destroy_action only", func(m *serviceResourceModel) {
 			m.DestroyAction = types.StringValue("ignore")
 		}, false},
-		{"tfstate_values changed", func(m *serviceResourceModel) {
+		// redeploy_on_change defaults to false: input diffs are absorbed
+		// into state without deploying.
+		{"tfstate_values changed, redeploy off", func(m *serviceResourceModel) {
+			m.TFStateValues = types.StringValue(`{"k":"v2"}`)
+		}, false},
+		{"tfstate_func_prefix changed, redeploy off", func(m *serviceResourceModel) {
+			m.TFStateFuncPrefix = types.StringValue("alt_")
+		}, false},
+		{"redeploy_on_change flipped on, no other change", func(m *serviceResourceModel) {
+			m.RedeployOnChange = types.BoolValue(true)
+		}, false},
+		{"tfstate_values changed, redeploy on", func(m *serviceResourceModel) {
+			m.RedeployOnChange = types.BoolValue(true)
 			m.TFStateValues = types.StringValue(`{"k":"v2"}`)
 		}, true},
-		{"tfstate_func_prefix changed", func(m *serviceResourceModel) {
+		{"tfstate_func_prefix changed, redeploy on", func(m *serviceResourceModel) {
+			m.RedeployOnChange = types.BoolValue(true)
 			m.TFStateFuncPrefix = types.StringValue("alt_")
 		}, true},
-		{"destroy_action and tfstate_values both changed", func(m *serviceResourceModel) {
+		{"destroy_action and tfstate_values both changed, redeploy on", func(m *serviceResourceModel) {
+			m.RedeployOnChange = types.BoolValue(true)
 			m.DestroyAction = types.StringValue("ignore")
 			m.TFStateValues = types.StringValue(`{"k":"v2"}`)
 		}, true},

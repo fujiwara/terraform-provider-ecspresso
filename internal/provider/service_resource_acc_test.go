@@ -51,6 +51,7 @@ func TestAccEcspressoService_basic(t *testing.T) {
 		t.Fatalf("failed to load bootstrap tfstate from %s: %v", tfstateURL, err)
 	}
 
+	var firstApplyAt string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -73,7 +74,33 @@ resource "ecspresso_service" "test" {
 					resource.TestCheckResourceAttrSet("ecspresso_service.test", "cluster_arn"),
 					resource.TestCheckResourceAttrSet("ecspresso_service.test", "cluster_name"),
 					resource.TestCheckResourceAttrSet("ecspresso_service.test", "last_apply_at"),
+					resource.TestCheckResourceAttr("ecspresso_service.test", "redeploy_on_change", "false"),
+					resource.TestCheckResourceAttrWith("ecspresso_service.test", "last_apply_at", func(v string) error {
+						firstApplyAt = v
+						return nil
+					}),
 				),
+			},
+			// With redeploy_on_change unset (false), a tfstate_values diff
+			// is absorbed as a state-only update: no ecspresso deploy runs
+			// and last_apply_at keeps the value recorded by step 1.
+			{
+				Config: fmt.Sprintf(`
+provider "ecspresso" {}
+
+resource "ecspresso_service" "test" {
+  config_path = %q
+  tfstate_values = jsonencode({
+%s    "output.acc_test_extra_key" = "state-only-change"
+  })
+}
+`, cfgPath, tfstateValuesHCL),
+				Check: resource.TestCheckResourceAttrWith("ecspresso_service.test", "last_apply_at", func(v string) error {
+					if v != firstApplyAt {
+						return fmt.Errorf("last_apply_at changed from %q to %q; expected a state-only update without deploy", firstApplyAt, v)
+					}
+					return nil
+				}),
 			},
 		},
 	})
