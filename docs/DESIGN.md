@@ -26,14 +26,24 @@ ECSのデプロイは [kayac/ecspresso](https://github.com/kayac/ecspresso) で�
 
 | 担当 | 範囲 |
 |------|------|
-| terraform (この Provider 経由) | 初回構築、依存リソース(IAM Role / ALB / VPC 等)が変わったときの再デプロイ、destroy |
-| ecspresso CLI(アプリ開発者直接) | taskdef.json / service_def.json の編集を伴う日常デプロイ、image tag 更新、scale 操作 |
+| terraform (この Provider 経由) | 初回構築(bootstrap)、destroy。opt-in 時のみ依存リソースの変化での再デプロイ |
+| ecspresso CLI(アプリ開発者直接) | taskdef.json / service_def.json の編集を伴う日常デプロイ、image tag 更新、scale 操作、依存リソース変化後の再デプロイ |
 
 両者は同じ `ecspresso.yml` / `taskdef.json` / `service_def.json` を共有する。terraform は ecspresso の deploy ループに常時介入はしない。
 
+### bootstrap-first への方針転換(v0.1.0)
+
+当初は `tfstate_values` の diff が無条件に redeploy を起こす設計だったが、**deploy が走るのは Create 時のみをデフォルト**とし、diff での redeploy は `redeploy_on_change = true` の明示 opt-in に変更した。理由:
+
+- この provider の最大の動機は「terraform apply 一発で全体構築」であり、構築後の deploy は CLI の領分。tf 経由の redeploy は `--force-new-deployment` / rollback / diff 等の ecspresso の便利機能を一切使えず、CLI に対する劣化窓口でしかない
+- 依存リソースの値が変わった場合も、apply 完了後なら CLI が実 tfstate から最新値を読めるため、tf 側で redeploy する必然性がない
+- default off なら「別件の infra 変更の apply に deploy が紛れ込む」事故が起きない
+
+`redeploy_on_change = false`(default)時の input diff は **state-only update** として吸収する(deploy せず state の値だけ更新)。`ignore_changes` と違い state 内の `tfstate_values` が新鮮に保たれるので、lenient Read のレンダリングも安定する。
+
 ### この役割分担から出る帰結
 
-- terraform 側の redeploy は **terraform inputs の diff** だけで判定する(後述)
+- terraform 側の redeploy は **`redeploy_on_change = true` のときの terraform inputs の diff** だけで判定する(後述)
 - `taskdef.json` / `service_def.json` の **ファイル内容を hash したりして tf state に持ち込まない**
 - AWS 側の task definition revision は **computed attribute としても露出しない**(CLI で常に進む値で、tf が authoritative に保てない)
 - CLI で revision が何度進んでも、terraform apply は spurious redeploy を出さない
@@ -70,8 +80,9 @@ null_resource方式に対する優位点は主に4つ:
 | 名前 | 必須 | 説明 |
 |------|------|------|
 | `config_path` | Required | ecspresso.yml へのパス。**相対パスは `.tf` のあるディレクトリではなく `terraform` プロセスの CWD 基準**(Terraform は属性文字列を rewrite せず、provider 側でモジュールパスを知る手段はないため)。安全側のイディオムは `"${path.module}/ecspresso.yml"`。`-chdir` や child module 化で壊れにくくなる |
-| `tfstate_values` | Optional (string; JSON object) | resource 単位の tfstate 上書き値(後述)。**redeploy のトリガ**でもある。`jsonencode({...})` で渡す JSON オブジェクト文字列。文字列にしている理由は 1b 節参照(初回構築の inconsistent final plan 回避) |
+| `tfstate_values` | Optional (string; JSON object) | resource 単位の tfstate 上書き値(後述)。`jsonencode({...})` で渡す JSON オブジェクト文字列。default では diff は state-only update で吸収され、`redeploy_on_change = true` のときだけ **redeploy のトリガ**になる。文字列にしている理由は 1b 節参照(初回構築の inconsistent final plan 回避) |
 | `tfstate_func_prefix` | Optional (string, default `""`) | 上書きを適用する tfstate plugin の指定。ecspresso 設定で複数の tfstate plugin を `func_prefix` で区別している場合に対象を選ぶ。1 個しか tfstate plugin が無い大半のケースでは指定不要 |
+| `redeploy_on_change` | Optional (bool, default `false`) | `tfstate_values` / `tfstate_func_prefix` の diff で redeploy するかどうか。default off = deploy は Create 時のみ(bootstrap-first)。plan 側の値で判定するので false→true にした apply からただちに効く |
 | `destroy_action` | Optional | `delete` (default) / `ignore` |
 
 ### `destroy_action` の値設計
@@ -141,8 +152,9 @@ provider が `service_name` / `cluster_arn` を computed で出している主�
 
 | 変化したもの | redeploy する? | 理由 |
 |--------------|---------------|------|
-| `tfstate_values` のいずれかの値 | yes | tf 管理リソースの変化を ecspresso 側に伝播する必要 |
-| `tfstate_func_prefix` | yes | ターゲットの tfstate plugin が変わる |
+| `tfstate_values` のいずれかの値 | `redeploy_on_change = true` のときのみ | default は bootstrap-first で state-only update。opt-in 時は tf 管理リソースの変化を ecspresso 側に伝播 |
+| `tfstate_func_prefix` | `redeploy_on_change = true` のときのみ | 同上(ターゲットの tfstate plugin が変わる) |
+| `redeploy_on_change` 自体 | **no** | update ポリシーの宣言であって deploy の入力ではない(state-only update) |
 | `config_path` | yes (recreate 寄り) | 別の service を指している可能性 |
 | `taskdef.json` のファイル内容 | **no** | tf の関心外。ecspresso CLI 担当 |
 | `service_def.json` のファイル内容 | **no** | 同上 |
@@ -153,7 +165,7 @@ provider が `service_name` / `cluster_arn` を computed で出している主�
 
 - **Create**: `ecspresso deploy`(v2では新規/更新の区別なし)。computed attribute を AWS から取得して state に書く
 - **Read**: DescribeServicesでACTIVE確認、computed更新、存在しなければ `RemoveResource`。**input(`tfstate_values` / `tfstate_func_prefix` / `config_path` / `destroy_action`)を絶対に書き換えない**
-- **Update**: tf-side input の diff が来たら deploy。AWS 側状態とは比較しない
+- **Update**: `redeploy_on_change = true` かつ tf-side input の diff が来たら deploy。それ以外は state-only update(deploy せず state の値だけ更新)。AWS 側状態とは比較しない
 - **Delete**: `destroy_action` に従う
 - **ImportState**: ID形式は `<cluster>/<service>` が素直。configは別途.tfに書く
 

@@ -16,11 +16,17 @@ Manages an Amazon ECS service through ecspresso.
 resource "ecspresso_service" "app" {
   config_path = "${path.module}/ecspresso.yml"
 
-  # A diff in any of these values causes Terraform to re-run `ecspresso deploy`.
+  # Values that ecspresso's `tfstate(...)` lookups resolve against on the
+  # first apply (bootstrap). Later diffs here only update Terraform state;
+  # run `ecspresso deploy` from the CLI for day-to-day deploys.
   tfstate_values = jsonencode({
     "aws_lb_target_group.app.arn" = aws_lb_target_group.app.arn
     "aws_iam_role.task.arn"       = aws_iam_role.task.arn
   })
+
+  # Opt in to redeploy via Terraform when tfstate_values changes.
+  # Not recommended: the ecspresso CLI is the better tool for deploys.
+  # redeploy_on_change = true
 }
 ```
 
@@ -34,8 +40,9 @@ resource "ecspresso_service" "app" {
 ### Optional
 
 - `destroy_action` (String) Action taken on destroy. `delete` (default) scales the service to 0, drains tasks, then deletes the service. `ignore` leaves the service untouched in AWS and only removes it from Terraform state.
+- `redeploy_on_change` (Boolean) Whether a diff in `tfstate_values` / `tfstate_func_prefix` triggers an `ecspresso deploy` on the next apply. Defaults to `false`: this provider is meant for bootstrap, so `ecspresso deploy` runs only when the resource is created, and later input changes are absorbed into Terraform state without touching AWS. Setting `true` restores deploy-on-diff, but day-to-day deploys are still better done with the ecspresso CLI, which offers the full feature set (`--force-new-deployment`, rollback, diff, ...) that this provider does not expose.
 - `tfstate_func_prefix` (String) Identifies which tfstate plugin in `ecspresso.yml` receives the `tfstate_values` overrides. Matches the plugin's `func_prefix` field; defaults to the empty string, which targets the default (no-prefix) tfstate plugin. Only needed when the ecspresso config declares multiple tfstate plugins and the Terraform-managed half is not the default one.
-- `tfstate_values` (String) A JSON object — pass it with `jsonencode({...})` — mapping tfstate addresses (`"aws_iam_role.task"`, `"output.foo"`) to values that ecspresso's `tfstate(...)` lookups resolve against, including nested lookups like `tfstate('aws_iam_role.task.arn')`. These take precedence over the tfstate file the plugin would load from `path` / `url`. A diff here is the primary signal that triggers an `ecspresso deploy`. It is a JSON string (not a typed object) so that referencing whole resource objects created in the same apply does not trip Terraform's "inconsistent final plan".
+- `tfstate_values` (String) A JSON object — pass it with `jsonencode({...})` — mapping tfstate addresses (`"aws_iam_role.task"`, `"output.foo"`) to values that ecspresso's `tfstate(...)` lookups resolve against, including nested lookups like `tfstate('aws_iam_role.task.arn')`. These take precedence over the tfstate file the plugin would load from `path` / `url`. By default a diff here only updates Terraform state; set `redeploy_on_change = true` to make it trigger an `ecspresso deploy`. It is a JSON string (not a typed object) so that referencing whole resource objects created in the same apply does not trip Terraform's "inconsistent final plan".
 
 ### Read-Only
 

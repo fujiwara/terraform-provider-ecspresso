@@ -1,6 +1,8 @@
 # terraform-provider-ecspresso
 
-A Terraform provider that manages Amazon ECS services through [kayac/ecspresso](https://github.com/kayac/ecspresso). Runs ecspresso as a Go library inside Terraform — no `null_resource + local-exec`, no three-phase apply.
+A Terraform provider that **bootstraps** Amazon ECS services through [kayac/ecspresso](https://github.com/kayac/ecspresso). Runs ecspresso as a Go library inside Terraform — no `null_resource + local-exec`, no three-phase apply.
+
+This provider is for bootstrap: `ecspresso deploy` runs when the resource is first created, so a single `terraform apply` can build the whole stack (IAM/ALB → ECS service → Auto Scaling/CodeDeploy). Day-to-day deploys belong to the ecspresso CLI, which shares the same config files and offers the full feature set (`--force-new-deployment`, rollback, diff, ...) this provider deliberately does not expose. Redeploying from Terraform on input changes is possible but opt-in (`redeploy_on_change = true`) and not recommended.
 
 **Status:** Published on the [Terraform Registry](https://registry.terraform.io/providers/fujiwara/ecspresso/latest) as `fujiwara/ecspresso`. Build / release: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Design: [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -21,7 +23,9 @@ resource "ecspresso_service" "app" {
   config_path = "${path.module}/ecspresso.yml"
 
   # Must list every `tfstate(...)` reference your ecspresso config uses;
-  # missing keys fail the apply. A diff here triggers `ecspresso deploy`.
+  # missing keys fail the apply. Used to render the config on the first
+  # apply; later diffs here only update Terraform state (see
+  # `redeploy_on_change`).
   tfstate_values = jsonencode({
     "aws_lb_target_group.app.arn" = aws_lb_target_group.app.arn
     "aws_iam_role.task.arn"       = aws_iam_role.task.arn
@@ -38,8 +42,9 @@ Run `terraform apply`. Set AWS credentials and any `{{ env "FOO" }}` / `{{ must_
 | name | description |
 |------|-------------|
 | `config_path` *(required)* | Path to `ecspresso.yml`. Prefer `"${path.module}/..."`. Changing this forces replacement. |
-| `tfstate_values` | JSON object string (`jsonencode({...})`) mapping tfstate addresses (`"aws_iam_role.task"`, `"output.foo"`, …) to the values ecspresso's `tfstate(...)` lookups resolve against. A diff here is the redeploy trigger. |
+| `tfstate_values` | JSON object string (`jsonencode({...})`) mapping tfstate addresses (`"aws_iam_role.task"`, `"output.foo"`, …) to the values ecspresso's `tfstate(...)` lookups resolve against. By default a diff here only updates Terraform state; with `redeploy_on_change = true` it triggers a redeploy. |
 | `tfstate_func_prefix` | Matches a tfstate plugin's `func_prefix`. Default `""`. Only needed with multiple tfstate plugins. |
+| `redeploy_on_change` | `false` (default): `ecspresso deploy` runs only when the resource is created; later `tfstate_values` / `tfstate_func_prefix` diffs are absorbed into state without touching AWS. `true`: those diffs trigger a redeploy. Prefer the ecspresso CLI for deploys. |
 | `destroy_action` | `delete` (default) or `ignore`. `ignore` removes the resource from Terraform state without touching AWS. |
 
 ### Computed attributes
@@ -65,7 +70,8 @@ This provider runs ecspresso as a Go library inside Terraform, exposes service i
 
 **Terraform handles bootstrap and dependency wiring. The `ecspresso` CLI handles day-to-day application deploys.** Both roles share the same `ecspresso.yml` / `taskdef.json` / `service_def.json` files, but Terraform deliberately stays out of the ongoing deploy loop.
 
-- The **only** signal that triggers a Terraform-side redeploy is a diff in `tfstate_values` (or `tfstate_func_prefix`). When a Terraform-managed IAM Role ARN, target group ARN, etc. changes, ecspresso re-runs to pick it up.
+- By default, `ecspresso deploy` runs **only when the resource is created**. Later diffs in `tfstate_values` / `tfstate_func_prefix` are absorbed into Terraform state without deploying; when a Terraform-managed value the service depends on changes, redeploy with the ecspresso CLI (which reads the freshly-applied tfstate).
+- `redeploy_on_change = true` opts in to redeploying on those diffs. Even then the provider exposes none of ecspresso's deploy conveniences (`--force-new-deployment`, rollback, diff, `--no-wait`, ...), so the CLI remains the recommended deploy tool.
 - Terraform doesn't track `taskdef.json` / `service_def.json` — ship those via `ecspresso deploy` CLI.
 - Task definition revision is not surfaced as an attribute; it advances on every CLI deploy and can't be kept authoritative.
 
@@ -107,9 +113,9 @@ data "aws_ecs_service" "app" {
 # data.aws_ecs_service.app.task_definition, .desired_count, .launch_type, ...
 ```
 
-### Forcing a redeploy, passing CLI flags
+### Redeploying, passing CLI flags
 
-The provider does not expose a way to force a redeploy or pass `ecspresso deploy` flags (`--force-new-deployment`, `--no-wait`, `--suspend-auto-scaling`, …) as Terraform attributes. Run the ecspresso CLI directly against the same `ecspresso.yml` when you need any of those. The provider also has no `envs` attribute — see Quick start for OS env handling.
+Deploys after the initial bootstrap are the ecspresso CLI's job: run `ecspresso deploy` against the same `ecspresso.yml`. The provider does not expose a way to force a redeploy or pass `ecspresso deploy` flags (`--force-new-deployment`, `--no-wait`, `--suspend-auto-scaling`, …) as Terraform attributes, and with the default `redeploy_on_change = false` it never deploys on input changes either. Setting `redeploy_on_change = true` makes `tfstate_values` diffs redeploy from Terraform, but the CLI remains the better tool. The provider also has no `envs` attribute — see Quick start for OS env handling.
 
 ### Adopting an existing ECS service (no `terraform import`)
 
