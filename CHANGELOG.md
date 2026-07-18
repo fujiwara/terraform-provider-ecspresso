@@ -1,5 +1,8 @@
 # Changelog
 
+## [v0.1.0](https://github.com/fujiwara/terraform-provider-ecspresso/compare/v0.0.6...v0.1.0) - 2026-07-18
+- Make bootstrap the default: add redeploy_on_change (default false) by @fujiwara in https://github.com/fujiwara/terraform-provider-ecspresso/pull/34
+
 ## [v0.0.6](https://github.com/fujiwara/terraform-provider-ecspresso/compare/v0.0.5...v0.0.6) - 2026-05-29
 - Make from-scratch plan→apply work with config-level tfstate by @fujiwara in https://github.com/fujiwara/terraform-provider-ecspresso/pull/23
 
